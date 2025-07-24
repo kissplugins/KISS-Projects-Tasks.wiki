@@ -4,3 +4,4 @@
 ===
 - Changelog announcement feature upon startup and manual command. 
 - Switch Daily View report to Grid.js tables. 
+- Follow through on Claude Recommendations

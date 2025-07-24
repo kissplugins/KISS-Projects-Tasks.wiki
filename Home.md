@@ -2,5 +2,5 @@
 
 ### Road Map
 ===
-- Changelog announcement feature upon startup and command. 
+- Changelog announcement feature upon startup and manual command. 
 - Switch Daily View report to Grid.js tables. 

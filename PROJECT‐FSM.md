@@ -1,39 +1,122 @@
-Integration Strategy
-Phase 1: Non-Breaking Integration
+# Today Page FSM Plan (Revised)
 
-Add FSM alongside existing code - Don't replace existing functionality immediately
-Start with timer states - Most critical and self-contained
-Add debugging benefits - Enhanced state visibility in your existing debug panel
+This document defines a pragmatic, low‑risk path to introduce a Finite State Machine (FSM) to the Today page. The goal is clearer state management, fewer race conditions, and better debugging without breaking existing behavior.
 
-Phase 2: Gradual Migration
+---
 
-Replace jQuery event handlers with FSM-driven logic
-Consolidate state management - Move scattered state variables into FSM context
-Add state persistence - Save/restore FSM state for better user experience
+## Architecture overview
 
-Phase 3: Advanced Features
+- Two small FSMs instead of one composite:
+  - TimerFSM: IDLE → STARTING → RUNNING → STOPPING → ERROR
+  - DataFSM: IDLE → LOADING → LOADED → ERROR
+- Controller: minimal glue that forwards events between FSMs when needed
+- Effects layer: DOM/network operations live here and are injected into FSMs; the FSMs stay pure and testable
+- Server‑authoritative context: timer state rehydrated from the server on page load
 
-Add hierarchical states for complex workflows (using XState if needed)
-State-driven testing - Generate test cases based on state transitions
-Visual debugging - State machine visualization tools
+Key benefits: simpler state spaces, better unit testing, and no “LOADING_WITH_TIMER” combinatorics.
 
-Specific Benefits for Your Codebase
+---
 
-Timer Conflict Prevention: FSMs prevent impossible states and impossible transitions without having to litter your code with if-statements javascript - What is a Finite State Machine and What is it Used For? - Stack Overflow
-AJAX Race Condition Handling: Clear state transitions prevent overlapping requests
-Debugging Today Page Issues: Clear state logic visualization makes it relatively easier to identify errors Introduction to State Machines in React with XState - GeekyAnts - GeekyAnts
-Session Recovery: Better handling of localStorage recovery scenarios with defined error states
+## State definitions (authoritative)
 
-Should You Implement This?
-Yes, absolutely - but start small:
+TimerFSM events:
+- START_TIMER, TIMER_STARTED(payload), START_FAILED(reason)
+- STOP_TIMER, TIMER_STOPPED(payload), STOP_FAILED(reason)
+- TIMER_ERROR(reason)
 
-High Impact, Low Risk: Focus on the timer states first (IDLE → STARTING → RUNNING → STOPPING)
-Immediate Benefits: Better debugging, clearer code organization
-Future-Proof: FSMs help developers maintain a clear overview of states and their relationships as the system evolves Dave Bitter | Finite State Machines in JavaScript
+DataFSM events:
+- LOAD_ENTRIES(date), ENTRIES_LOADED(entries, html, total), ENTRIES_FAILED(reason)
 
-The Today page is complex enough to benefit significantly from FSM structure, but contained enough that implementation won't be overwhelming. This would make an excellent pilot for potentially expanding FSMs to other parts of your plugin.
+Effects to inject:
+- effects.startTimer(taskId, title) → Promise<{startUtc, postId, sessionIndex}>
+- effects.stopTimer(postId) → Promise<{stopUtc}>
+- effects.loadEntries(date) → Promise<{entries, html, total}>
+- effects.updateTimerUI(state, ctx), effects.toggleLoading(isOn), effects.renderEntries(html), effects.showError(msg)
+- effects.rehydrate() → Promise<{running: boolean, startUtc?, postId?, sessionIndex?}>
 
-## Sample Code below
+---
+
+## Actionable checklist by phase
+
+### Phase 0 – Preparation (non‑breaking)
+- [ ] Create a small effects module interface (just types/stubs)
+- [ ] Add a global feature flag window.PTT_FSM_ENABLED (default false)
+- [ ] Add debug rendering hook: when ptt_debug=1, show FSM state+nextEvents in the existing debug panel
+
+Acceptance: No behavior changes when the flag is false.
+
+### Phase 1 – Pilot: TimerFSM only (keep current jQuery for everything else)
+- [ ] Implement TimerFSM (pure JS class) with states: IDLE, STARTING, RUNNING, STOPPING, ERROR
+- [ ] Wire “Start/Stop” buttons to TimerFSM when PTT_FSM_ENABLED=true; otherwise fall back to current handlers
+- [ ] Implement effects.startTimer/stopTimer using existing AJAX endpoints; set context from server response (startUtc, postId, sessionIndex)
+- [ ] Implement rehydrate on page load: effects.rehydrate() then TimerFSM → RUNNING or IDLE accordingly
+- [ ] Guard rapid clicks and double requests; ignore events not allowed in current state
+- [ ] Update Today timer display using effects.updateTimerUI on entry/exit of RUNNING
+- [ ] Log transitions to console when ptt_debug=1
+
+Acceptance:
+- [ ] Cannot start if another task is running (server enforces; UI reflects ERROR with reason "conflict_active_elsewhere")
+- [ ] Timer survives page refresh (rehydrates)
+- [ ] Start/Stop are idempotent; no duplicate sessions
+- [ ] No regressions when feature flag is off
+
+### Phase 2 – DataFSM migration (loading/refresh)
+- [ ] Implement DataFSM with IDLE, LOADING, LOADED, ERROR
+- [ ] Replace Today page loading with effects.loadEntries(date)
+- [ ] Handle stale responses: if selectedDate changed during load, discard old result
+- [ ] While TimerFSM is RUNNING, DataFSM loads do not disrupt the timer UI
+- [ ] Update UI via effects.toggleLoading and effects.renderEntries
+
+Acceptance:
+- [ ] Spinner shows/hides correctly during loads
+- [ ] Race conditions avoided (no flicker or stale data after rapid date changes)
+
+### Phase 3 – Consolidation and cleanup
+- [ ] Remove legacy jQuery handlers replaced by FSM when flag ships to 100%
+- [ ] Keep effects layer as the only place with DOM and AJAX code
+- [ ] Add a single TodayController that constructs TimerFSM, DataFSM, and wires events
+- [ ] Unit smoke tests for both FSMs (transition tables for happy paths and common errors)
+
+Acceptance:
+- [ ] No duplicate event handlers remain
+- [ ] FSMs are pure and testable; effects mocked in tests
+
+### Phase 4 – Optional enhancements
+- [ ] Local state persistence: store minimal FSM context in localStorage on transitions; restore when rehydration fails
+- [ ] Error taxonomy: network_error, permission_error, validation_error, conflict_active_elsewhere
+- [ ] Visualization: add simple diagram JSON and render in debug when ptt_debug=1 (or use XState Diagram later)
+- [ ] Replace hand‑rolled FSMs with XState if/when hierarchical states are needed
+
+---
+
+## Event and effect contracts (concrete)
+
+- START_TIMER payload: { taskId: number, title: string }
+- TIMER_STARTED payload from server: { postId: number, sessionIndex: number, startUtc: "YYYY-MM-DD HH:mm:ss" }
+- STOP_TIMER payload: none (TimerFSM uses postId from context)
+- TIMER_STOPPED payload from server: { stopUtc: string }
+- LOAD_ENTRIES payload: { date: "YYYY-MM-DD" }
+- ENTRIES_LOADED payload: { entries: any[], html: string, total: string }
+
+All times are UTC strings. Client‑side elapsed display should treat them as UTC (append 'Z' when creating Date objects).
+
+---
+
+## Rollout plan
+
+- Ship Phase 1 behind window.PTT_FSM_ENABLED and ptt_debug=1 defaulting it on for admins only
+- Observe logs and user feedback; fix issues
+- Enable for all admins → then for editors → then for all users
+- Proceed to Phase 2 once Start/Stop stability is confirmed
+
+---
+
+## Notes
+
+- Keep server authoritative for collisions and invariants (one active session per user). Client FSM reflects, not dictates, truth.
+- Keep Today page durations and all persisted timestamps in UTC; UI formatting stays local.
+- If we later adopt XState, we can lift these pure FSMs into XState models with minimal code churn.
+
 
 /**
  * Finite State Manager for PTT Today Page
